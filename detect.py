@@ -1,7 +1,9 @@
 import os
+import argparse
+from contextlib import contextmanager
+
 import tqdm
 import torch
-import argparse
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from watermarks.xsir.watermark import (
@@ -16,6 +18,25 @@ from watermarks.xkgw.watermark_processor import (
 )
 
 from utils import read_jsonl, append_jsonl
+
+
+@contextmanager
+def exclusive_output_lock(output_file: str):
+    """Serialize writers to the same JSONL so parallel runs cannot duplicate rows."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = output_file + ".lock"
+    lock_f = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        lock_f.close()
+
 
 def get_length(text, tokenizer):
     return len(tokenizer.encode(text))
@@ -74,30 +95,38 @@ def main(args):
     else:
         raise ValueError(f"Incorrect watermark method: {args.watermark_method}")
 
-    # Load data
-    done_data = read_jsonl(args.output_file) if os.path.isfile(args.output_file) else []
+    # Load data (output read + appends must be serialized — parallel runs share resume logic)
     detect_data = read_jsonl(args.detect_file)
-    if len(detect_data) == len(done_data):
-        print("All data has been processed. Exiting...")
-        return
+    with exclusive_output_lock(args.output_file):
+        done_data = read_jsonl(args.output_file) if os.path.isfile(args.output_file) else []
+        if len(detect_data) == len(done_data):
+            print("All data has been processed. Exiting...")
+            return
 
-    # Detect
-    detect_data = detect_data[len(done_data):]
-    with torch.no_grad():
-        for dd in tqdm.tqdm(detect_data):
-            try:
-                detect_res = watermark_detector.detect(dd["response"])
-            except ValueError as e:
-                if "Must have at least" in str(e):
-                    # Input is too short
-                    detect_res = {"z_score": None}
-                else:
-                    raise e
-            z_score = detect_res["z_score"]
-            biases = detect_res["biases"] if "biases" in detect_res else None
-            if is_nan(z_score):
-                z_score = None
-            append_jsonl(args.output_file, {"z_score": z_score, "prompt": dd["prompt"], "response": dd["response"], "biases": biases})
+        to_process = detect_data[len(done_data) :]
+        with torch.no_grad():
+            for dd in tqdm.tqdm(to_process):
+                try:
+                    detect_res = watermark_detector.detect(dd["response"])
+                except ValueError as e:
+                    if "Must have at least" in str(e):
+                        # Input is too short
+                        detect_res = {"z_score": None}
+                    else:
+                        raise e
+                z_score = detect_res["z_score"]
+                biases = detect_res["biases"] if "biases" in detect_res else None
+                if is_nan(z_score):
+                    z_score = None
+                append_jsonl(
+                    args.output_file,
+                    {
+                        "z_score": z_score,
+                        "prompt": dd["prompt"],
+                        "response": dd["response"],
+                        "biases": biases,
+                    },
+                )
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Compare the z-scores of strings in detect_file.')

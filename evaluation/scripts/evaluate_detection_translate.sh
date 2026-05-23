@@ -22,6 +22,7 @@ GEN_DIR="$WORK_DIR/evaluation/gen"
 # Load shared configuration
 source "$WORK_DIR/evaluation/common/config.sh"
 source "$WORK_DIR/evaluation/common/languages.sh"
+source "$WORK_DIR/evaluation/common/utils.sh"
 
 # Get target languages based on category
 case "$CATEGORY" in

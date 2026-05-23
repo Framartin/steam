@@ -31,6 +31,31 @@ def main(args):
         translated_data = []
 
     total = len(input_data)
+
+    # Parallel or repeated runs can append a second full pass (len > total). Deduplicate
+    # by prompt (first occurrence wins) and realign to input order so resume indices match.
+    if len(translated_data) > total:
+        by_prompt = {}
+        for row in translated_data:
+            p = row.get("prompt")
+            if p is not None and p not in by_prompt:
+                by_prompt[p] = row
+        missing = [inp["prompt"] for inp in input_data if inp["prompt"] not in by_prompt]
+        if missing:
+            raise SystemExit(
+                f"Output {args.output_file!r} has {len(translated_data)} lines (> input {total}) "
+                f"but after deduplication {len(missing)} prompts are still missing. "
+                "Delete the output file or repair it manually."
+            )
+        translated_data = [by_prompt[inp["prompt"]] for inp in input_data]
+        with open(args.output_file, "w", encoding="utf-8") as f:
+            for row in translated_data:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(
+            f"⚠️ Output had extra lines; deduplicated by prompt to {len(translated_data)} lines "
+            f"(input {total})."
+        )
+
     done = len(translated_data)
     print(f"Translating '{translation_part}' from {args.src_lang} to {args.tgt_lang}")
     print(f"{total} samples found. {done} already translated.")

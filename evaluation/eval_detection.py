@@ -48,7 +48,8 @@ def main(args):
 
     if len(hm_list) != len(wm_list):
         print(
-            "The number of zscores in the human and watermark files are not the same."
+            "The number of zscores in the human and watermark files are not the same "
+            f"(human: {len(hm_list)}, watermark: {len(wm_list)})."
         )
         return
 
