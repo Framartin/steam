@@ -79,8 +79,21 @@ def main(args):
         model.config.pad_token_id = model.config.eos_token_id
         print("Set pad token to eos token")
 
-    if torch.__version__ >= "2" and sys.platform != "win32":
+    # Gemma 4 (and some multimodal causal LMs) often fail or regress with torch.compile.
+    if (
+        torch.__version__ >= "2"
+        and sys.platform != "win32"
+        and getattr(model.config, "model_type", None) != "gemma4"
+    ):
         model = torch.compile(model)
+
+    # Gemma 4 and some multimodal stacks omit vocab_size on config; tokenizer is authoritative.
+    _vs = getattr(model.config, "vocab_size", None)
+    if _vs is None:
+        _vs = getattr(tokenizer, "vocab_size", None)
+    if _vs is None:
+        _vs = len(tokenizer)
+    vocab_size = int(_vs)
 
     # Load watermark
     if args.watermark_method in ["xsir", "sir"]:
@@ -89,7 +102,7 @@ def main(args):
                 device,
                 args.window_size,
                 tokenizer,
-                vocab_size=model.config.vocab_size,
+                vocab_size=vocab_size,
             )
             logits_processor = XSIRLogitsProcessor(watermark_model)
         elif args.watermark_type == "context":
@@ -101,7 +114,7 @@ def main(args):
                 delta=args.delta,
                 transform_model_path=args.transform_model,
                 embedding_model=args.embedding_model,
-                vocab_size=model.config.vocab_size,
+                vocab_size=vocab_size,
             )
             logits_processor = XSIRLogitsProcessor(watermark_model)
         else:

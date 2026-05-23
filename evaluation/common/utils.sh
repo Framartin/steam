@@ -33,7 +33,7 @@ run_generation() {
 
     python3 "$WORK_DIR/gen.py" \
         --base_model "$model_name" \
-        --fp16 \
+        ${STEAM_DTYPE_FLAGS:---fp16} \
         --batch_size "$BATCH_SIZE" \
         --seed "$seed" \
         --input_file "$input_file" \

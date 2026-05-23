@@ -15,7 +15,7 @@ MODEL_ABBRS=(
 )
 
 # Watermark methods and seeds
-WATERMARK_METHODS=("xsir" "xkgw")
+WATERMARK_METHODS=("kgw" "xsir" "xkgw")
 SEEDS=(0 42 123)
 
 # Translators (used as attackers and defenders)
@@ -36,4 +36,11 @@ EMBEDDING_MODEL="paraphrase-multilingual-mpnet-base-v2"
 if [ ${#MODEL_NAMES[@]} -ne ${#MODEL_ABBRS[@]} ]; then
     echo "❌ MODEL_NAMES and MODEL_ABBRS length mismatch."
     exit 1
+fi
+
+# When GEMMA4_PIPELINE=1 (see evaluation/scripts/run_basic_pipeline_gemma4.sh), override paper models / batch / dtype for Gemma 4.
+_CONFIG_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ "${GEMMA4_PIPELINE:-}" = 1 ] && [ -f "$_CONFIG_COMMON_DIR/config_gemma4.sh" ]; then
+    # shellcheck disable=SC1091
+    source "$_CONFIG_COMMON_DIR/config_gemma4.sh"
 fi

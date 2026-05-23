@@ -30,6 +30,7 @@ env/
 ENV/
 .env
 .venv/
+.venv-gemma4/
 
 # Test, coverage, and type-check caches
 .pytest_cache/
