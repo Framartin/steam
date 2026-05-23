@@ -23,6 +23,7 @@ The work was supported by [Parameter Lab](https://parameterlab.de), which provid
   - [2. STEAM](#2-steam-)
 - [Key Results](#key-results)
 - [Installation](#installation)
+  - [Optional: Gemma 4 models](#optional-gemma-4-models)
 - [Code Structure](#code-structure)
 - [Core Components](#core-components)
   - [1. Text Generation (`gen.py`)](#1-text-generation-genpy-)
@@ -35,9 +36,11 @@ The work was supported by [Parameter Lab](https://parameterlab.de), which provid
   - [1. Compute γ-lang Calibration](#1-compute-γ-lang-calibration)
   - [2. Run STEAM Detection](#2-run-steam-detection)
   - [3. Evaluate STEAM Results](#3-evaluate-steam-results)
+  - [4. Wall-clock timing with cache disabled](#4-wall-clock-timing-with-cache-disabled)
 - [Experiments](#experiments)
   - [Attacker-Defender Pairs](#attacker-defender-pairs)
   - [Multi-Step Pivot Attacks](#multi-step-pivot-attacks)
+  - [Translate-Then-Paraphrase (combined attack)](#translate-then-paraphrase-combined-attack)
   - [Text Length Analysis](#text-length-analysis)
 - [Configuration](#configuration)
 - [Cite](#cite)
@@ -103,6 +106,27 @@ source .venv/bin/activate
 uv sync
 ```
 
+### Optional: Gemma 4 models
+
+[Gemma 4](https://huggingface.co/docs/transformers/model_doc/gemma4) checkpoints (for example `google/gemma-4-E4B`) need **Transformers ≥ 5.5** and **PyTorch ≥ 2.4** so the `gemma4` architecture loads with working PyTorch bindings. The default environment (`uv.lock` / `pyproject.toml`) stays pinned to Transformers 4.x for the paper’s exact stack.
+
+Use a **separate venv** and the pinned snapshot **`requirements-gemma4.lock`** (same role as `uv.lock` for this alternate stack):
+
+```bash
+uv venv .venv-gemma4 --python 3.10
+uv pip sync requirements-gemma4.lock -p .venv-gemma4/bin/python
+```
+
+Pass `-p .venv-gemma4/bin/python` so installs land in that interpreter even if another env is active. Run experiments against Gemma 4 with `source .venv-gemma4/bin/activate` (or invoke `.venv-gemma4/bin/python` explicitly). The lockfile also pins **`lang2vec`** and a compatible **`setuptools`** so **STEAM** (`steam/detector.py`, URIEL features) works after a clean `uv pip sync`.
+
+To refresh the pin file after changing packages inside `.venv-gemma4`:
+
+```bash
+uv pip freeze -p .venv-gemma4/bin/python > requirements-gemma4.tmp && mv requirements-gemma4.tmp requirements-gemma4.lock
+```
+
+Restore the single `# …` comment line at the top of `requirements-gemma4.lock` afterward if you want to keep the note about regeneration.
+
 ## Code Structure
 
 ```
@@ -125,7 +149,8 @@ STEAM/
 ├── attack/                          # Translation attack modules
 │   ├── google_translate.py          # Google Translate (via deep_translator)
 │   ├── deepseek_translate.py        # DeepSeek API translator
-│   └── openai_translate.py          # GPT-4o-mini translator
+│   ├── openai_translate.py          # GPT-4o-mini translator
+│   └── openrouter_paraphrase.py     # In-language LLM paraphrase (OpenRouter) for combined attacks
 │
 ├── data/
 │   ├── dataset/                     # mC4 prompts (en, fr, de, zh, etc.)
@@ -198,6 +223,8 @@ python evaluation/eval_detection.py \
 ### 4. STEAM Module (`steam/`)
 
 The STEAM detection module. Contains the Bayesian Optimisation detector and all supporting components.
+
+**Implementation note:** `steam/detector.py` builds a **KGW** detector only (γ_lang–corrected z-scores after back-translation search). **X-SIR** and **X-KGW** robustness in this repo are evaluated with **`detect.py`** + **`eval_detection.py`** on the translated (or attacked) jsonl, not through the STEAM BO loop.
 
 | File                                   | Description                                                                          |
 | -------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -278,6 +305,24 @@ This runs `steam/detector.py` for each model × seed × watermark method × lang
 bash evaluation/scripts/evaluate_detection_steam.sh new_supported
 ```
 
+### 4. Wall-clock timing with cache disabled
+
+For latency breakdowns (translate vs local detect vs BO surrogate fit vs acquisition), run the detector on a small subset and write one JSON record per text:
+
+```bash
+# In-process Google Translate cache off so every call hits the network path
+# (does not change Google’s own remote behaviour).
+export STEAM_DISABLE_TRANSLATION_CACHE=1
+
+# Example: Gemma 4 stack, 20 texts, budget 20, outputs under results/steam_latency_probe/
+source .venv-gemma4/bin/activate
+GEMMA4_PIPELINE=1 bash evaluation/scripts/run_steam_latency_probe.sh de 20
+```
+
+Paper models use `.venv` and omit `GEMMA4_PIPELINE`; arguments are `[tgt_lang] [num_texts] [translator]` (defaults `de`, `20`, `google`).
+
+The probe script calls `steam/detector.py` with `--latency_jsonl …` and then `evaluation/scripts/summarize_steam_latency_jsonl.py` on the result. For a custom path, pass `--latency_jsonl /path/to/timings.jsonl` to `detector.py` yourself and aggregate with the same summarizer.
+
 ---
 
 ## Experiments
@@ -306,6 +351,57 @@ bash evaluation/scripts/generate_pivot_translate.sh
 # Run STEAM on pivot-attacked texts
 bash evaluation/scripts/run_steam_pivot.sh
 ```
+
+### Translate-Then-Paraphrase (Combined Attack)
+
+Evaluates when the attacker uses the usual English → target translation (Google), then **in-language LLM paraphrasing** on that text via [OpenRouter](https://openrouter.ai/). The bundled scripts target the **Gemma 4** stack: they set **`GEMMA4_PIPELINE=1`** and read/write under **`evaluation/gen/gemma-4-E4B/new_supported/{kgw,xsir,xkgw}_seed*/`** (`evaluation/common/config_gemma4.sh`). Target languages are **German, Hindi, Hebrew** (`ATTACKER_DEFENDER_LANGS` in `evaluation/common/languages.sh`).
+
+**Data layout:** **Watermarked** `mc4.en-<lang>.mod.jsonl` is paraphrased **per watermark method** (separate outputs under `kgw_seed*`, `xsir_seed*`, `xkgw_seed*`). **Human** text is paraphrased once under **`kgw_seed*/`** and **copied** to the xsir/xkgw dirs so every method shares the same human attack surface.
+
+**Environment:** `OPENROUTER_API_KEY`. Optional: `OPENROUTER_PARAPHRASE_MODEL` (default `openai/gpt-5.4-nano` in `attack/openrouter_paraphrase.py`).
+
+**Prerequisite:** translated jsonl for Gemma 4 (e.g. `GEMMA4_PIPELINE=1 bash evaluation/scripts/run_basic_pipeline_gemma4.sh`). Use **`source .venv-gemma4/bin/activate`** for steps that load the model (`detect.py`, `steam/detector.py`).
+
+| Step | Script | Role |
+| ---- | ------ | ---- |
+| 1 | `generate_translate_then_paraphrase.sh` | Writes `*.post_paraphrase.jsonl` via `attack/openrouter_paraphrase.py` |
+| 2 | `run_detect_post_paraphrase.sh` | Runs **`detect.py`** on post-paraphrase jsonl → `*.post_paraphrase.z_score.jsonl` for **KGW, X-KGW, X-SIR** (human scores: KGW only, under `kgw_seed*/`) |
+| 3 | `evaluate_detection_post_paraphrase.sh` | Prints **AUC** and **TPR@FPR=0.01** for **all three** methods (same human/mod pairing convention as `evaluate_detection_translate.sh`) |
+| 4 | `run_steam_translate_paraphrase.sh [translator]` | Runs **`steam/detector.py`** on **KGW** post-paraphrase watermarked text only (`kgw_seed*/`) |
+| 5 | `evaluate_steam_translate_paraphrase.sh [translator]` | Evaluates **STEAM** (BO) z-scores from step 4 — **KGW only**; there is no XSIR/X-KGW STEAM path in `steam/detector.py` |
+
+**Why STEAM eval is KGW-only:** The STEAM implementation fits BO around the **KGW** detector and γ_lang calibration. XSIR and X-KGW on this attack are covered by steps **2–3** (`detect.py`), not by `evaluate_steam_translate_paraphrase.sh`.
+
+```bash
+# 1) Paraphrase (OpenRouter; project `.venv` is enough if `openai` / `langcodes` import)
+bash evaluation/scripts/generate_translate_then_paraphrase.sh
+
+# 2–5) Gemma 4 venv for GPU detection + STEAM
+source .venv-gemma4/bin/activate
+bash evaluation/scripts/run_detect_post_paraphrase.sh
+bash evaluation/scripts/evaluate_detection_post_paraphrase.sh
+bash evaluation/scripts/run_steam_translate_paraphrase.sh google
+bash evaluation/scripts/evaluate_steam_translate_paraphrase.sh google
+```
+
+**Inspect pairs** (original vs paraphrased `response`):
+
+```bash
+python evaluation/scripts/show_paraphrase_pairs.py \
+  --original evaluation/gen/gemma-4-E4B/new_supported/kgw_seed0/mc4.en-de.mod.jsonl \
+  --paraphrased evaluation/gen/gemma-4-E4B/new_supported/kgw_seed0/mc4.en-de.mod.post_paraphrase.jsonl
+```
+
+Use the corresponding paths under `xsir_seed*` / `xkgw_seed*` to compare those watermarks.
+
+**Markdown tables:** Baseline (translation-only) vs post-paraphrase for **de / hi / iw** — merge logs with `results/gemma4/xkgw_xsir_kgw.txt` + `results/gemma4/steam.txt` for baseline, and save post-paraphrase eval output (step 3: `… post-paraphrase attack (lang)`; step 5: `… defender=… (post-paraphrase attack)`) into files such as `results/gemma4/paraphrase_then_translate.txt` and `results/gemma4/paraphrase_then_translate_steam.txt`, then run:
+
+```bash
+python evaluation/scripts/format_paraphrase_attack_comparison_table.py \
+  -o results/gemma4/paraphrase_attack_tables.md
+```
+
+For **baseline-only** pipe tables over the full `new_supported` language set, use `python evaluation/scripts/format_xkgw_xsir_log_table.py` (defaults to `results/gemma4/xkgw_xsir_kgw.txt` and `results/gemma4/steam.txt` when present).
 
 ### Text Length Analysis
 
