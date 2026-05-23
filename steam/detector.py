@@ -18,10 +18,11 @@ Author: Asim
 import os
 import json
 import math
+import time
 import numpy as np
 import logging
 import argparse
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Optional, Any
 
 import torch
 from transformers import AutoTokenizer
@@ -74,7 +75,8 @@ class STEAMDetector:
                  n_initial: int = 3,
                  max_evaluations: int = 15,
                  random_state: int = 42,
-                 translator: str = "google"):
+                 translator: str = "google",
+                 latency_jsonl: Optional[str] = None):
         self.watermark_detector = watermark_detector
         self.target_lang = target_lang
         self.input_dir = input_dir
@@ -82,6 +84,7 @@ class STEAMDetector:
         self.n_initial = n_initial
         self.max_evaluations = max_evaluations
         self.random_state = random_state
+        self.latency_jsonl = latency_jsonl
 
         logging.basicConfig(level=logging.INFO,
                           format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -168,6 +171,7 @@ class STEAMDetector:
         Translate text to back-translation language and detect watermark.
         Z-score is recomputed using γ_lang instead of default γ=0.25.
         """
+        self._last_translate_detect_latency = None
         try:
             bt_iso1 = iso3_to_iso1(bt_lang)
             target_iso1 = iso3_to_iso1(self.target_lang_iso3)
@@ -176,13 +180,26 @@ class STEAMDetector:
                 self.logger.error(f"Language code conversion failed: {bt_lang} or {self.target_lang_iso3}")
                 return 0.0, "", False
 
+            profile = self.latency_jsonl is not None
+            if profile:
+                t_tr0 = time.perf_counter()
             translated_text = self.backtranslator.translate_text(text, target_iso1, bt_iso1)
+            if profile:
+                t_tr1 = time.perf_counter()
 
             if translated_text is None:
                 self.logger.error(f"Translation failed: {target_iso1} → {bt_iso1}")
                 return 0.0, "", False
 
+            if profile:
+                t_det0 = time.perf_counter()
             detection_result = self.watermark_detector.detect(translated_text)
+            if profile:
+                t_det1 = time.perf_counter()
+                self._last_translate_detect_latency = {
+                    'translate': t_tr1 - t_tr0,
+                    'detect': t_det1 - t_det0,
+                }
             num_green = detection_result.get('num_green_tokens')
             num_scored = detection_result.get('num_tokens_scored')
 
@@ -202,13 +219,16 @@ class STEAMDetector:
         """Evaluate a back-translation language for a specific text."""
         z_score, translated_text, success = self._translate_and_detect(text, bt_lang)
 
-        return {
+        out_eval: Dict[str, Any] = {
             'bt_lang': bt_lang,
             'z_score': z_score,
             'feature_vector': self._feature_vectors.get(bt_lang, np.zeros(self.feature_dim)),
             'translated_text': translated_text if success else '',
             'success': success
         }
+        if self.latency_jsonl and self._last_translate_detect_latency:
+            out_eval['latency'] = dict(self._last_translate_detect_latency)
+        return out_eval
 
     def run(self, num_texts: int = 500, input_mod: str = None,
             input_hum: str = None, output_prefix: str = None) -> str:
@@ -233,10 +253,14 @@ class STEAMDetector:
         prefix = output_prefix or self.target_lang
         mod_output = os.path.join(self.output_dir, f"mc4.{prefix}.bo.z_score.jsonl")
         hum_output = os.path.join(self.output_dir, f"mc4.{prefix}.bo.hum.z_score.jsonl")
+        latency_f = None
+        if self.latency_jsonl:
+            os.makedirs(os.path.dirname(self.latency_jsonl) or '.', exist_ok=True)
+            latency_f = open(self.latency_jsonl, 'w', encoding='utf-8')
 
-        # Resume: count existing lines
+        # Resume: count existing lines (disabled when recording latency — use a fresh output_prefix)
         start_idx = 0
-        if os.path.exists(mod_output) and os.path.exists(hum_output):
+        if not self.latency_jsonl and os.path.exists(mod_output) and os.path.exists(hum_output):
             with open(mod_output, 'r') as f:
                 start_idx = sum(1 for _ in f)
             with open(hum_output, 'r') as f:
@@ -258,6 +282,7 @@ class STEAMDetector:
 
                 try:
                     # BO on watermarked text
+                    bo_lat: Optional[Dict[str, Any]] = {} if self.latency_jsonl else None
                     result = optimize_single_text(
                         text=text_content,
                         prompt=prompt,
@@ -268,6 +293,7 @@ class STEAMDetector:
                         n_initial=self.n_initial,
                         max_evaluations=self.max_evaluations,
                         random_state=self.random_state,
+                        latency_out=bo_lat,
                     )
 
                     best_bt_lang_iso3 = result['best_bt_lang_iso3']
@@ -285,10 +311,20 @@ class STEAMDetector:
                     f_mod.write(json.dumps(mod_result) + '\n')
 
                     # Apply same back-translation language to human text
+                    hum_wall = 0.0
+                    hum_tr = 0.0
+                    hum_det = 0.0
                     if best_bt_lang_iso3 and i < len(hum_data):
                         hum_text = hum_data[i].get('response', '')
                         hum_prompt = hum_data[i].get('prompt', '')
+                        if latency_f is not None:
+                            t_h0 = time.perf_counter()
                         z_score, translated, success = self._translate_and_detect(hum_text, best_bt_lang_iso3)
+                        if latency_f is not None:
+                            hum_wall = time.perf_counter() - t_h0
+                            if self._last_translate_detect_latency:
+                                hum_tr = float(self._last_translate_detect_latency.get('translate', 0.0))
+                                hum_det = float(self._last_translate_detect_latency.get('detect', 0.0))
                         hum_result = {
                             'z_score': z_score if success else 0.0,
                             'prompt': hum_prompt,
@@ -298,13 +334,33 @@ class STEAMDetector:
                         hum_result = {'z_score': 0.0, 'prompt': '', 'response': ''}
                     f_hum.write(json.dumps(hum_result) + '\n')
 
+                    if latency_f is not None and bo_lat is not None:
+                        rec = {
+                            'text_idx': i,
+                            'tgt_lang': self.target_lang,
+                            'translator': type(self.backtranslator).__name__,
+                            'n_initial': self.n_initial,
+                            'max_evaluations': self.max_evaluations,
+                            **bo_lat,
+                            'sec_wall_human_followup': hum_wall,
+                            'sec_sum_translate_human': hum_tr,
+                            'sec_sum_detect_human': hum_det,
+                        }
+                        latency_f.write(json.dumps(rec) + '\n')
+                        latency_f.flush()
+
                 except Exception as e:
                     self.logger.error(f"Error processing text {i}: {e}")
                     f_mod.write(json.dumps({'z_score': 0.0, 'prompt': prompt, 'response': text_content}) + '\n')
                     f_hum.write(json.dumps({'z_score': 0.0, 'prompt': '', 'response': ''}) + '\n')
 
+        if latency_f is not None:
+            latency_f.close()
+
         self.logger.info(f"Watermarked results: {mod_output}")
         self.logger.info(f"Human results:       {hum_output}")
+        if self.latency_jsonl:
+            self.logger.info(f"Latency profile:     {self.latency_jsonl}")
         return mod_output
 
 
@@ -329,6 +385,10 @@ def main():
                         help="Override human input file path")
     parser.add_argument("--output_prefix", type=str, default=None,
                         help="Override output prefix (e.g. en-de.gpt4o)")
+    parser.add_argument("--latency_jsonl", type=str, default=None,
+                        help="If set, write one JSON object per processed text with wall-clock breakdown "
+                             "(BO loop, translate vs local detect, GP fit vs acquisition). "
+                             "Disables resume; use a dedicated output_dir/output_prefix.")
 
     # Watermark
     parser.add_argument('--watermark_method', type=str, choices=["xsir", "kgw", "xkgw", "sir"], default="kgw")
@@ -353,7 +413,8 @@ def main():
         n_initial=args.n_initial,
         max_evaluations=args.max_evaluations,
         random_state=args.random_state,
-        translator=args.translator
+        translator=args.translator,
+        latency_jsonl=args.latency_jsonl,
     )
 
     output_file = steam_detector.run(

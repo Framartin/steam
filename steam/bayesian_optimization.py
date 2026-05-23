@@ -7,6 +7,7 @@ linguistic feature vectors and find the back-translation language that
 maximizes the γ_lang-corrected z-score.
 """
 
+import time
 import numpy as np
 import logging
 from typing import Dict, List, Any, Optional
@@ -32,7 +33,8 @@ def sample_initial_bt_langs(available_bt_langs: List[str], n_initial: int,
 
 def bo_suggest_next_bt_lang(evaluations: List[Dict[str, Any]],
                             available_bt_langs: List[str],
-                            feature_vectors: Dict[str, np.ndarray]) -> Optional[str]:
+                            feature_vectors: Dict[str, np.ndarray],
+                            bo_timing: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """
     Use BoTorch GP + LogEI to suggest next back-translation language.
 
@@ -48,6 +50,8 @@ def bo_suggest_next_bt_lang(evaluations: List[Dict[str, Any]],
     # Need at least 2 successful evaluations to fit a GP
     successful = [e for e in evaluations if e['success']]
     if len(successful) < 2:
+        if bo_timing is not None:
+            bo_timing['n_random_fallback'] = bo_timing.get('n_random_fallback', 0) + 1
         return np.random.choice(remaining)
 
     try:
@@ -60,7 +64,11 @@ def bo_suggest_next_bt_lang(evaluations: List[Dict[str, Any]],
         # Fit GP surrogate model
         gp = SingleTaskGP(train_X, train_Y)
         mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
+        if bo_timing is not None:
+            t_fit0 = time.perf_counter()
         fit_gpytorch_mll(mll)
+        if bo_timing is not None:
+            t_fit1 = time.perf_counter()
 
         # Build tensor of ALL unevaluated candidate feature vectors
         candidate_features = torch.tensor(
@@ -72,13 +80,22 @@ def bo_suggest_next_bt_lang(evaluations: List[Dict[str, Any]],
         best_f = train_Y.max()
         ei = LogExpectedImprovement(gp, best_f=best_f)
         # LogEI expects shape (batch, q, d) — add q=1 dimension
+        if bo_timing is not None:
+            t_acq0 = time.perf_counter()
         ei_values = ei(candidate_features.unsqueeze(1))
-        best_idx = ei_values.argmax().item()
+        if bo_timing is not None:
+            t_acq1 = time.perf_counter()
+            bo_timing['sec_gp_fit'] = bo_timing.get('sec_gp_fit', 0.0) + (t_fit1 - t_fit0)
+            bo_timing['sec_acq'] = bo_timing.get('sec_acq', 0.0) + (t_acq1 - t_acq0)
+            bo_timing['n_gp_suggest'] = bo_timing.get('n_gp_suggest', 0) + 1
 
+        best_idx = ei_values.argmax().item()
         return remaining[best_idx]
 
     except Exception as e:
         logger.error(f"BO suggestion failed: {e}")
+        if bo_timing is not None:
+            bo_timing['n_random_fallback'] = bo_timing.get('n_random_fallback', 0) + 1
         return np.random.choice(remaining)
 
 
@@ -86,7 +103,8 @@ def optimize_single_text(text: str, prompt: str, text_id: int,
                          available_bt_langs: List[str],
                          feature_vectors: Dict[str, np.ndarray],
                          evaluate_fn, n_initial: int,
-                         max_evaluations: int, random_state: int) -> Dict[str, Any]:
+                         max_evaluations: int, random_state: int,
+                         latency_out: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Run BO optimization for a single text.
 
@@ -107,6 +125,20 @@ def optimize_single_text(text: str, prompt: str, text_id: int,
     logger.info(f"Starting BO for text {text_id}")
 
     evaluations = []
+    t_wall0 = time.perf_counter() if latency_out is not None else None
+    bo_timing: Optional[Dict[str, Any]] = {} if latency_out is not None else None
+    sum_translate = 0.0
+    sum_detect = 0.0
+
+    def _merge_eval_latency(eval_result: Dict[str, Any]) -> None:
+        nonlocal sum_translate, sum_detect
+        if latency_out is None:
+            return
+        lat = eval_result.get('latency')
+        if not lat:
+            return
+        sum_translate += float(lat.get('translate', 0.0))
+        sum_detect += float(lat.get('detect', 0.0))
 
     # Phase 1: Evaluate initial back-translation languages
     initial_bt_langs = sample_initial_bt_langs(available_bt_langs, n_initial, random_state, text_id)
@@ -115,19 +147,39 @@ def optimize_single_text(text: str, prompt: str, text_id: int,
     for bt_lang in initial_bt_langs:
         eval_result = evaluate_fn(text, bt_lang)
         evaluations.append(eval_result)
+        _merge_eval_latency(eval_result)
         logger.info(f"  Initial {bt_lang}: z={eval_result['z_score']:.3f}")
 
     # Find current best
     successful_evals = [e for e in evaluations if e['success']]
     if not successful_evals:
         logger.error(f"No successful evaluations for text {text_id}")
+        if latency_out is not None:
+            wall = time.perf_counter() - t_wall0
+            latency_out.clear()
+            latency_out.update({
+                'sec_wall_bo': wall,
+                'sec_sum_translate': sum_translate,
+                'sec_sum_detect': sum_detect,
+                'sec_sum_bo_gp_fit': 0.0,
+                'sec_sum_bo_acquisition': 0.0,
+                'sec_other_bo_loop': wall - sum_translate - sum_detect,
+                'n_evaluations': len(evaluations),
+                'n_bo_suggest_calls': 0,
+                'n_bo_gp_suggest': 0,
+                'n_bo_random_fallback': 0,
+            })
         return {'z_score': 0.0, 'best_bt_lang_iso3': None, 'best_translated_text': text, 'prompt': prompt}
 
     best_eval = max(successful_evals, key=lambda x: x['z_score'])
 
     # Phase 2: BO optimization loop
     for iteration in range(max_evaluations - n_initial):
-        next_bt_lang = bo_suggest_next_bt_lang(evaluations, available_bt_langs, feature_vectors)
+        if bo_timing is not None:
+            bo_timing['n_suggest_calls'] = bo_timing.get('n_suggest_calls', 0) + 1
+        next_bt_lang = bo_suggest_next_bt_lang(
+            evaluations, available_bt_langs, feature_vectors, bo_timing=bo_timing,
+        )
         if not next_bt_lang:
             break
 
@@ -135,6 +187,7 @@ def optimize_single_text(text: str, prompt: str, text_id: int,
 
         eval_result = evaluate_fn(text, next_bt_lang)
         evaluations.append(eval_result)
+        _merge_eval_latency(eval_result)
 
         if eval_result['success'] and eval_result['z_score'] > best_eval['z_score']:
             best_eval = eval_result
@@ -143,9 +196,28 @@ def optimize_single_text(text: str, prompt: str, text_id: int,
 
     logger.info(f"  Text {text_id}: best={best_eval['bt_lang']}, z={best_eval['z_score']:.3f}")
 
-    return {
+    out: Dict[str, Any] = {
         'z_score': best_eval['z_score'],
         'best_bt_lang_iso3': best_eval['bt_lang'],
         'best_translated_text': best_eval['translated_text'],
         'prompt': prompt,
     }
+    if latency_out is not None:
+        wall = time.perf_counter() - t_wall0
+        bo_gp = float(bo_timing.get('sec_gp_fit', 0.0)) if bo_timing else 0.0
+        bo_acq = float(bo_timing.get('sec_acq', 0.0)) if bo_timing else 0.0
+        accounted = sum_translate + sum_detect + bo_gp + bo_acq
+        latency_out.clear()
+        latency_out.update({
+            'sec_wall_bo': wall,
+            'sec_sum_translate': sum_translate,
+            'sec_sum_detect': sum_detect,
+            'sec_sum_bo_gp_fit': bo_gp,
+            'sec_sum_bo_acquisition': bo_acq,
+            'sec_other_bo_loop': max(0.0, wall - accounted),
+            'n_evaluations': len(evaluations),
+            'n_bo_suggest_calls': int(bo_timing.get('n_suggest_calls', 0)) if bo_timing else 0,
+            'n_bo_gp_suggest': int(bo_timing.get('n_gp_suggest', 0)) if bo_timing else 0,
+            'n_bo_random_fallback': int(bo_timing.get('n_random_fallback', 0)) if bo_timing else 0,
+        })
+    return out

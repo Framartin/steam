@@ -6,6 +6,7 @@ This module provides real-time backtranslation using Google Translate
 for the BO-enhanced STEAM watermark detection system.
 """
 
+import os
 import time
 import logging
 from typing import Dict, Any, Optional
@@ -59,9 +60,10 @@ class RealtimeBacktranslator:
         source_lang = self.normalize_lang_code(source_lang)
         target_lang = self.normalize_lang_code(target_lang)
 
-        # Check cache
-        cache_key = (text[:100], source_lang, target_lang)  # Use first 100 chars as key
-        if cache_key in self.translation_cache:
+        # Cold-cache / latency runs: STEAM_DISABLE_TRANSLATION_CACHE=1 skips this dict only.
+        use_cache = os.environ.get("STEAM_DISABLE_TRANSLATION_CACHE", "") != "1"
+        cache_key = (text[:100], source_lang, target_lang) if use_cache else None
+        if use_cache and cache_key in self.translation_cache:
             return self.translation_cache[cache_key]
 
         try:
@@ -84,8 +86,8 @@ class RealtimeBacktranslator:
             # Perform translation
             translated_text = translator.translate(text)
 
-            # Cache result
-            self.translation_cache[cache_key] = translated_text
+            if use_cache and cache_key is not None:
+                self.translation_cache[cache_key] = translated_text
 
             self.logger.debug(f"Translated {source_lang}→{target_lang}: {text[:50]}...")
             return translated_text
