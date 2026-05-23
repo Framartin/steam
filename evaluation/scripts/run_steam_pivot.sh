@@ -23,6 +23,9 @@ source "$WORK_DIR/evaluation/common/utils.sh"
 
 TGT_LANGS=("${NEW_SUPPORTED_LANGS[@]}")
 
+# override the watermark method to kgw
+WATERMARK_METHODS=("kgw")
+
 # Main loop
 for i in "${!MODEL_NAMES[@]}"; do
     MODEL_NAME="${MODEL_NAMES[$i]}"
@@ -31,9 +34,8 @@ for i in "${!MODEL_NAMES[@]}"; do
     for SEED in "${SEEDS[@]}"; do
         for WATERMARK_METHOD in "${WATERMARK_METHODS[@]}"; do
             WATERMARK_DIR="$GEN_DIR/$MODEL_ABBR/new_supported/${WATERMARK_METHOD}_seed${SEED}"
-            MAPPING_FILE="$MAPPING_DIR/${WATERMARK_METHOD}_mapping.json"
 
-            WATERMARK_FLAGS=$(get_watermark_flags "$WATERMARK_METHOD" "$MAPPING_FILE")
+            WATERMARK_FLAGS="--watermark_method kgw"
 
             for TGT_LANG in "${TGT_LANGS[@]}"; do
                 for PVT_LANG in "${PIVOT_LANGS[@]}"; do

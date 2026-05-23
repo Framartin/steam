@@ -60,6 +60,11 @@ for i in "${!MODEL_NAMES[@]}"; do
 
     for WATERMARK_METHOD in "${WATERMARK_METHODS[@]}"; do
 
+        if [[ "$WATERMARK_METHOD" == "kgw" ]]; then
+            echo "▶️ Skipping $WATERMARK_METHOD — no semantic mapping (KGW uses tokenizer vocab directly)."
+            continue
+        fi
+
         echo "▶️ Generating semantic mappings for $MODEL_NAME - $CATEGORY using $WATERMARK_METHOD"
 
         for SEED in "${SEEDS[@]}"; do

@@ -49,9 +49,9 @@ for i in "${!MODEL_NAMES[@]}"; do
     for SEED in "${SEEDS[@]}"; do
         for WATERMARK_METHOD in "${WATERMARK_METHODS[@]}"; do
             WATERMARK_DIR="$GEN_DIR/$MODEL_ABBR/$ATTACKER/${WATERMARK_METHOD}_seed${SEED}"
-            MAPPING_FILE="$MAPPING_DIR/${WATERMARK_METHOD}_mapping.json"
 
-            WATERMARK_FLAGS=$(get_watermark_flags "$WATERMARK_METHOD" "$MAPPING_FILE")
+            # steam/detector.py only runs KGW detection + γ_lang (see run_steam.sh).
+            WATERMARK_FLAGS="--watermark_method kgw"
 
             for TGT_LANG in "${TARGET_LANGS[@]}"; do
                 MOD_FILE=$(get_mod_file "$WATERMARK_DIR" "$TGT_LANG" "$ATTACKER")
